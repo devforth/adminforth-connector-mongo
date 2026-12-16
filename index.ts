@@ -1,13 +1,15 @@
 import dayjs from 'dayjs';
 import { MongoClient } from 'mongodb';
 import { Decimal128, Double } from 'bson';
-import { IAdminForthDataSourceConnector, IAdminForthSingleFilter, IAdminForthAndOrFilter, AdminForthResource, IAggregationRule, IGroupByRule, IGroupByDateTrunc, IGroupByField, AdminForthResourceColumn } from 'adminforth';
-import { afLogger, checkIfFieldIsInsideResourceColumns } from 'adminforth';
+import { IAdminForthDataSourceConnector, IAdminForthSingleFilter, IAdminForthAndOrFilter, AdminForthResource, IAggregationRule, IGroupByRule, IGroupByDateTrunc, IGroupByField, AdminForthResourceColumn, IAdminForthFilterCapabilities } from 'adminforth';
+import { afLogger, checkIfFieldIsInsideResourceColumns, walkFilter } from 'adminforth';
 import { AdminForthDataTypes, AdminForthFilterOperators, AdminForthSortDirections, AdminForthBaseConnector } from 'adminforth';
 
-const escapeRegex = (value: any) => {
+const escapeRegex = (value: string) => {
     return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); // Escapes special characters
 };
+const MATCH_NOTHING = { $expr: false };
+const NUMERIC_TYPES = [AdminForthDataTypes.INTEGER, AdminForthDataTypes.DECIMAL, AdminForthDataTypes.FLOAT];
 function normalizeMongoValue(v: any) {
   if (v == null) {
     return v;
@@ -44,21 +46,11 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
         })();
     }
 
-    OperatorsMap = {
-        [AdminForthFilterOperators.EQ]: (value: any) => ({ $eq: value }),
-        [AdminForthFilterOperators.NE]: (value: any) => ({ $ne: value }),
-        [AdminForthFilterOperators.GT]: (value: any) => ({ $gt: value }),
-        [AdminForthFilterOperators.LT]: (value: any) => ({ $lt: value }),
-        [AdminForthFilterOperators.GTE]: (value: any) => ({ $gte: value }),
-        [AdminForthFilterOperators.LTE]: (value: any) => ({ $lte: value }),
-        [AdminForthFilterOperators.LIKE]: (value: any) => ({ $regex: escapeRegex(value) }),
-        [AdminForthFilterOperators.ILIKE]: (value: any) => ({ $regex: escapeRegex(value), $options: 'i' }),
-        [AdminForthFilterOperators.IN]: (value: any) => ({ $in: value }),
-        [AdminForthFilterOperators.NIN]: (value: any) => ({ $nin: value }),
-        [AdminForthFilterOperators.AND]: (value: any) => ({ $and: value }),
-        [AdminForthFilterOperators.OR]: (value: any) => ({ $or: value }),
-        [AdminForthFilterOperators.IS_EMPTY]: () => null,
-        [AdminForthFilterOperators.IS_NOT_EMPTY]: () => ({ $ne: null }),
+    filterCapabilities: IAdminForthFilterCapabilities = {
+        contract: 1,
+        rightField: true,
+        insecureRawNoSQL: true,
+        arrayMembership: true,
     };
 
     SortDirectionsMap = {
@@ -259,55 +251,50 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
     }
 
     getFilterQuery(resource: AdminForthResource, filter: IAdminForthSingleFilter | IAdminForthAndOrFilter): any {
-        // accept raw NoSQL filters for MongoDB
-        if ((filter as IAdminForthSingleFilter).insecureRawNoSQL !== undefined) {
-            return (filter as IAdminForthSingleFilter).insecureRawNoSQL;
-        }
+        const columnOf = (field: string) => resource.dataSourceColumns.find((col) => col.name === field);
+        // primary key lookups pass the raw record id, a string for numeric keys too
+        const toQueryValue = (field: string, value: any) => value !== null && NUMERIC_TYPES.includes(columnOf(field)?.type as any) ? +value : value;
+        const isNull = (field: string): any => columnOf(field)?.isArray?.enabled
+            // { field: null } also matches arrays which hold a null item
+            ? { [field]: { $eq: null, $not: { $type: 'array' } } }
+            : { [field]: { $eq: null } };
+        const not = (query: any) => ({ $nor: [query] });
+        // Mongo rejects an empty $or
+        const or = (children: any[]) => children.length ? { $or: children } : MATCH_NOTHING;
+        const isIn = (field: string, values: any[]) => {
+            const items = values.filter((value) => value !== null).map((value) => toQueryValue(field, value));
+            return or([
+                ...(items.length ? [{ [field]: { $in: items } }] : []),
+                ...(values.includes(null) ? [isNull(field)] : []),
+            ]);
+        };
+        const nullable = (field: string) => ({ $ifNull: [`$${field}`, null] });
 
-        // explicitly ignore raw SQL filters for MongoDB
-        if ((filter as IAdminForthSingleFilter).insecureRawSQL !== undefined) {
-            afLogger.warn(`⚠️  Ignoring insecureRawSQL filter for MongoDB:, ${(filter as IAdminForthSingleFilter).insecureRawSQL}`);
-            return {};
-        }
-
-        if ((filter as IAdminForthSingleFilter).field) {
-            // Field-to-field comparisons via $expr
-            if ((filter as IAdminForthSingleFilter).rightField) {
-                const left = `$${(filter as IAdminForthSingleFilter).field}`;
-                const right = `$${(filter as IAdminForthSingleFilter).rightField}`;
-                const op = (filter as IAdminForthSingleFilter).operator;
-                const exprOpMap = {
-                    [AdminForthFilterOperators.GT]: '$gt',
-                    [AdminForthFilterOperators.GTE]: '$gte',
-                    [AdminForthFilterOperators.LT]: '$lt',
-                    [AdminForthFilterOperators.LTE]: '$lte',
-                    [AdminForthFilterOperators.EQ]: '$eq',
-                    [AdminForthFilterOperators.NE]: '$ne',
-                } as const;
-                const mongoExprOp = (exprOpMap as any)[op as any] as any;
-                if (!mongoExprOp) {
-                    // For unsupported ops with rightField, return empty condition
-                    return {};
+        return walkFilter<any>(filter, {
+            and: (children) => children.length ? { $and: children } : {},
+            or,
+            compare: (field, operator, value) => {
+                if (value === null) {
+                    return operator === AdminForthFilterOperators.EQ ? isNull(field)
+                        : operator === AdminForthFilterOperators.NE ? not(isNull(field))
+                        : MATCH_NOTHING;
                 }
-                return { $expr: { [mongoExprOp]: [left, right] } };
-            }
-            const column = resource.dataSourceColumns.find((col) => col.name === (filter as IAdminForthSingleFilter).field);
-            const filterValue = (filter as IAdminForthSingleFilter).value;
-            if (column && [AdminForthDataTypes.INTEGER, AdminForthDataTypes.DECIMAL, AdminForthDataTypes.FLOAT].includes(column.type as any)) {
-                // Handle array values for IN/NIN operators
-                const convertedValue = Array.isArray(filterValue) 
-                    ? filterValue.map(v => +v) 
-                    : +filterValue;
-                return { [(filter as IAdminForthSingleFilter).field as any]: ((this.OperatorsMap as any)[filter.operator as any] as any)(convertedValue) };
-            }
-            return { [(filter as IAdminForthSingleFilter).field as any]: ((this.OperatorsMap as any)[filter.operator as any] as any)(filterValue) };
-        }
-
-        // filter is a AndOr filter
-        return ((this.OperatorsMap as any)[filter.operator as any] as any)((filter as IAdminForthAndOrFilter).subFilters
-            // mongodb should ignore raw SQL, but allow raw NoSQL
-            .filter((f) => (f as IAdminForthSingleFilter).insecureRawSQL === undefined)
-            .map((f) => this.getFilterQuery(resource, f)));
+                return { [field]: { [`$${operator}`]: toQueryValue(field, value) } };
+            },
+            in: isIn,
+            nin: (field, values) => not(isIn(field, values)),
+            like: (field, value) => ({ [field]: { $regex: escapeRegex(String(value)) } }),
+            ilike: (field, value) => ({ [field]: { $regex: escapeRegex(String(value)), $options: 'i' } }),
+            isEmpty: isNull,
+            isNotEmpty: (field) => not(isNull(field)),
+            fieldCompare: (field, operator, rightField) => {
+                const [left, right] = [nullable(field), nullable(rightField)];
+                const compared = { [`$${operator}`]: [left, right] };
+                // in $expr null and missing compare below every value, so exclude them unless it is IS DISTINCT FROM
+                return { $expr: operator === AdminForthFilterOperators.NE ? compared : { $and: [compared, { $ne: [left, null] }, { $ne: [right, null] }] } };
+            },
+            rawNoSql: (query) => query,
+        });
     }
 
     async getAggregateWithOriginalTypes({ resource, filters, aggregations, groupBy }: {
@@ -319,7 +306,7 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
 
         const collection = this.client.db().collection(resource.table);
 
-        const match = filters?.subFilters?.length ? this.getFilterQuery(resource, filters) : {};
+        const match = filters ? this.getFilterQuery(resource, filters) : {};
 
         const groupByRules = this.normalizeGroupByRules(groupBy);
         let groupId: any = null;
@@ -441,7 +428,7 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
 
 
         const collection = this.client.db().collection(tableName);
-        const query = filters.subFilters.length ? this.getFilterQuery(resource, filters) : {};
+        const query = filters ? this.getFilterQuery(resource, filters) : {};
 
         const sortArray: any[] = sort.map((s) => {
             return [s.field, this.SortDirectionsMap[s.direction]];
@@ -475,7 +462,7 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
             normalizedFilters = filterValidation.normalizedFilters as IAdminForthAndOrFilter;
         }
         const collection = this.client.db().collection(resource.table);
-        const query = normalizedFilters.subFilters.length ? this.getFilterQuery(resource, normalizedFilters) : {};
+        const query = normalizedFilters ? this.getFilterQuery(resource, normalizedFilters) : {};
         return await collection.countDocuments(query);
     }
 
