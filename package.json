@@ -8,6 +8,10 @@
     "node": ">=22"
   },
   "homepage": "https://adminforth.dev/docs/tutorial/Plugins/connector-mongo/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/devforth/adminforth-connector-mongo.git"
+  },
   "publishConfig": {
     "access": "public"
   },
