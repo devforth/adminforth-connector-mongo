@@ -143,7 +143,7 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
         return Array.from(fieldTypes.entries()).map(([name, types]) => {
             const primaryKey = name === '_id';
         
-            const priority = ['datetime', 'date', 'decimal', 'integer', 'float', 'boolean', 'json', 'string'];
+            const priority = ['datetime', 'date', 'decimal', 'float', 'integer', 'boolean', 'json', 'string'];
         
             const matched = priority.find(t => types.has(t)) || 'string';
         
