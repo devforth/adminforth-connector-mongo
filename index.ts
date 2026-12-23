@@ -415,7 +415,7 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
 
         return result.map((row: any) => {
             medianAliases.forEach(alias => {
-                row[alias] = calculateMedian(row[alias]);
+                row[alias] = calculateMedian(row[alias].filter((v: any) => v != null && Number.isFinite(+v)));
             });
             return row;
         });
