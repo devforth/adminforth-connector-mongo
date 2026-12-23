@@ -202,13 +202,13 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
             if (!value) {
                 return null;
             }
-            return dayjs(Date.parse(value)).toISOString();
+            return dayjs(new Date(value)).isValid() ? dayjs(new Date(value)).toISOString() : null;
 
         } else if (field.type == AdminForthDataTypes.DATE) {
             if (!value) {
                 return null;
             }
-            return dayjs(Date.parse(value)).toISOString().split('T')[0];
+            return dayjs(new Date(value)).isValid() ? dayjs(new Date(value)).toISOString().split('T')[0] : null;
 
         } else if (field.type == AdminForthDataTypes.BOOLEAN) {
           return value === null ? null : !!value;
@@ -369,6 +369,7 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
         }
 
         pipeline.push({ $group: groupStage });
+        pipeline.push({ $sort: { _id: 1 } });
 
         
         pipeline.push({
@@ -393,7 +394,7 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
                 ...Object.fromEntries(
                     Object.keys(groupStage)
                         .filter(k => k !== '_id')
-                        .map(k => [k, aggregations[k]?.operation === 'count_distinct' ? { $size: `$${k}` } : `$${k}`])
+                        .map(k => [k, aggregations[k]?.operation === 'count_distinct' ? { $size: { $setDifference: [`$${k}`, [null]] } } : `$${k}`])
                 ),
             },
         });
