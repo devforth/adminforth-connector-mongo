@@ -1,5 +1,5 @@
 import dayjs from 'dayjs';
-import { MongoClient } from 'mongodb';
+import { Long, MongoClient } from 'mongodb';
 import { Decimal128, Double } from 'bson';
 import { IAdminForthDataSourceConnector, IAdminForthSingleFilter, IAdminForthAndOrFilter, AdminForthResource, IAggregationRule, IGroupByRule, IGroupByDateTrunc, IGroupByField, AdminForthResourceColumn } from 'adminforth';
 import { afLogger, checkIfFieldIsInsideResourceColumns } from 'adminforth';
@@ -8,6 +8,15 @@ import { AdminForthDataTypes, AdminForthFilterOperators, AdminForthSortDirection
 const escapeRegex = (value: any) => {
     return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); // Escapes special characters
 };
+// a JS number rounds integers past 2^53, so text of such an integer becomes a 64-bit Long
+const toInteger = (value: any) => {
+    if (value instanceof Long) return value;
+    const isLong = typeof value === 'string' && /^\s*-?\d+\s*$/.test(value) && !Number.isSafeInteger(+value)
+        && BigInt.asIntN(64, BigInt(value)) === BigInt(value);
+    return isLong ? Long.fromBigInt(BigInt(value)) : +value;
+};
+// a stored double past 2^53 is listed rounded, so this text can mean that double too
+const isListedDouble = (value: any) => toInteger(value) instanceof Long && String(+value) === String(value).trim();
 function normalizeMongoValue(v: any) {
   if (v == null) {
     return v;
@@ -217,11 +226,23 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
                 return null;
             }
             return value?.toString();
+        } else if (field.type == AdminForthDataTypes.INTEGER) {
+            return value instanceof Long ? value.toString() : value;
+        } else if (field.isArray?.enabled && Array.isArray(value)) {
+            return value.map((item) => item instanceof Long ? item.toString() : item);
         }
 
         return value;
     }
 
+    validateAndSetFieldValue(field: any, value: any) {
+        return super.validateAndSetFieldValue(field, field.type === AdminForthDataTypes.INTEGER && value instanceof Long ? value.toString() : value);
+    }
+
+    // older cores make a JS number of the id here, which rounds it past 2^53
+    castRecordIdPart(_column: any, value: any) {
+        return value;
+    }
 
     setFieldValue(field: any, value: any) {
         if (value === undefined) return undefined;
@@ -238,7 +259,8 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
             if (value === "" || value === null) {
                 return null;
             }
-            return Number.isFinite(value) ? Math.trunc(value) : null;
+            const integer = typeof value === 'string' ? toInteger(value) : value;
+            return integer instanceof Long ? integer : Number.isFinite(integer) ? Math.trunc(integer) : null;
         }
 
         if (field.type === AdminForthDataTypes.FLOAT) {
@@ -253,6 +275,13 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
                 return null;
             }
             return value.toString();
+        }
+
+        if (field.isArray?.enabled && field.isArray.itemType === AdminForthDataTypes.INTEGER && Array.isArray(value)) {
+            return value.map((item) => {
+                const integer = toInteger(item);
+                return integer instanceof Long ? integer : item;
+            });
         }
 
         return value;
@@ -294,11 +323,24 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
             const column = resource.dataSourceColumns.find((col) => col.name === (filter as IAdminForthSingleFilter).field);
             const filterValue = (filter as IAdminForthSingleFilter).value;
             if (column && [AdminForthDataTypes.INTEGER, AdminForthDataTypes.DECIMAL, AdminForthDataTypes.FLOAT].includes(column.type as any)) {
+                const convert = (v: any) => column.type === AdminForthDataTypes.INTEGER ? toInteger(v) : +v;
                 // Handle array values for IN/NIN operators
                 const convertedValue = Array.isArray(filterValue) 
-                    ? filterValue.map(v => +v) 
-                    : +filterValue;
-                return { [(filter as IAdminForthSingleFilter).field as any]: ((this.OperatorsMap as any)[filter.operator as any] as any)(convertedValue) };
+                    ? filterValue.map(convert)
+                    : convert(filterValue);
+                const query = { [column.name]: ((this.OperatorsMap as any)[filter.operator as any] as any)(convertedValue) };
+                const doubles = column.type === AdminForthDataTypes.INTEGER ? [filterValue].flat().filter(isListedDouble).map(Number) : [];
+                if (doubles.length) {
+                    // the type keeps out a Long with the same value as the double
+                    const isDouble = { [column.name]: { $in: doubles, $type: 'double' } };
+                    if ([AdminForthFilterOperators.EQ, AdminForthFilterOperators.IN].includes(filter.operator as any)) {
+                        return { $or: [query, isDouble] };
+                    }
+                    if ([AdminForthFilterOperators.NE, AdminForthFilterOperators.NIN].includes(filter.operator as any)) {
+                        return { $and: [query, { $nor: [isDouble] }] };
+                    }
+                }
+                return query;
             }
             return { [(filter as IAdminForthSingleFilter).field as any]: ((this.OperatorsMap as any)[filter.operator as any] as any)(filterValue) };
         }
@@ -520,16 +562,49 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
         return ret.insertedId;
     }
 
+    // ids come as text, and MongoDB never finds a number by text
+    private idForms(resource: any, id: any): any[] {
+        const { type } = resource.dataSourceColumns.find((col: any) => col.primaryKey);
+        if (typeof id !== 'string' || !id.trim() || Number.isNaN(+id)) {
+            return [id];
+        }
+        if (type === AdminForthDataTypes.INTEGER) {
+            return [toInteger(id), ...(isListedDouble(id) ? [{ $eq: +id, $type: 'double' }] : []), id];
+        }
+        if (type === AdminForthDataTypes.FLOAT) {
+            return [+id, id];
+        }
+        if (type === AdminForthDataTypes.DECIMAL) {
+            const double = String(+id) === id.trim() ? [+id] : [];
+            try {
+                return [Decimal128.fromString(id.trim()), ...double, id];
+            } catch {
+                return [id]; // Decimal128 holds 34 digits, a longer value is stored as text
+            }
+        }
+        return [id];
+    }
+
     async updateRecordOriginalValues({ resource, recordId, newValues }: any) {
         const collection = this.client.db().collection(resource.table);
-        await collection.updateOne({ [this.getPrimaryKey(resource)]: recordId }, { $set: newValues });
+        // one value at a time, a sharded collection refuses $in here
+        for (const id of this.idForms(resource, recordId)) {
+            const res = await collection.updateOne({ [this.getPrimaryKey(resource)]: id }, { $set: newValues });
+            if (res.matchedCount > 0) {
+                return;
+            }
+        }
     }
 
     async deleteRecord({ resource, recordId }: any): Promise<boolean> {
-        const primaryKey = this.getPrimaryKey(resource);
         const collection = this.client.db().collection(resource.table);
-        const res = await collection.deleteOne({ [primaryKey]: recordId });
-        return res.deletedCount > 0;
+        for (const id of this.idForms(resource, recordId)) {
+            const res = await collection.deleteOne({ [this.getPrimaryKey(resource)]: id });
+            if (res.deletedCount > 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     async deleteMany({ resource, recordIds }: { resource: AdminForthResource; recordIds: string[] }): Promise<number> {
@@ -537,7 +612,10 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
             return 0;
         }
         const collection = this.client.db().collection(resource.table);
-        const res = await collection.deleteMany({[this.getPrimaryKey(resource)]: { $in: recordIds }});
+        const { type } = (resource.dataSourceColumns as any[]).find((col) => col.primaryKey);
+        // these ids come from a list, where only a Long or a Decimal128 turns into text
+        const ids = recordIds.flatMap((id) => this.idForms(resource, id).filter((form) => type === AdminForthDataTypes.DECIMAL || form === id || form instanceof Long));
+        const res = await collection.deleteMany({[this.getPrimaryKey(resource)]: { $in: ids }});
         return res.deletedCount ?? 0;
     }
 
