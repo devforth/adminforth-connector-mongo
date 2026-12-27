@@ -38,17 +38,24 @@ function normalizeMongoValue(v: any) {
 
 class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataSourceConnector {
 
+    private closed = false;
+
     async setupClient(url: any): Promise<void> {
         this.client = new MongoClient(url);
         (async () => {
-            try {
-                await this.client.connect();
-                this.client.on('error', (err: any) => {
-                    afLogger.error(`Mongo error: ${err.message}`);
-                });
-                afLogger.info('Connected to Mongo');
-            } catch (e) {
-                afLogger.error(`Failed to connect to Mongo: ${e}`);
+            while (!this.closed) {
+                try {
+                    await this.client.connect();
+                    this.client.on('error', (err: any) => {
+                        afLogger.error(`Mongo error: ${err.message}`);
+                    });
+                    afLogger.info('Connected to Mongo');
+                    return;
+                } catch (e) {
+                    afLogger.error(`Failed to connect to Mongo: ${e}`);
+                    // after a failed first connect the driver never tries again and refuses every query
+                    await new Promise((resolve) => { setTimeout(resolve, 5000).unref(); });
+                }
             }
         })();
     }
@@ -620,6 +627,7 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
     }
 
     async close() {
+        this.closed = true;
         await this.client.close()
     }
 }
