@@ -1,6 +1,5 @@
 import dayjs from 'dayjs';
-import { Long, MongoClient } from 'mongodb';
-import { Decimal128, Double } from 'bson';
+import { Decimal128, Double, Long, MongoClient } from 'mongodb';
 import { IAdminForthDataSourceConnector, IAdminForthSingleFilter, IAdminForthAndOrFilter, AdminForthResource, IAggregationRule, IGroupByRule, IGroupByDateTrunc, IGroupByField, AdminForthResourceColumn } from 'adminforth';
 import { afLogger, checkIfFieldIsInsideResourceColumns } from 'adminforth';
 import { AdminForthDataTypes, AdminForthFilterOperators, AdminForthSortDirections, AdminForthBaseConnector } from 'adminforth';
@@ -17,12 +16,22 @@ const toInteger = (value: any) => {
 };
 // a stored double past 2^53 is listed rounded, so this text can mean that double too
 const isListedDouble = (value: any) => toInteger(value) instanceof Long && String(+value) === String(value).trim();
+// MongoDB compares a Decimal128 as a number, text it only compares with text
+const toDecimal = (value: any) => {
+    try {
+        return Decimal128.fromString(String(value).trim());
+    } catch {
+        return value; // null, or more than the 34 digits a Decimal128 holds: such a number is stored as text
+    }
+};
+const plainNumberFormat = new Intl.NumberFormat('en-US', { useGrouping: false, maximumFractionDigits: 100 });
 function normalizeMongoValue(v: any) {
   if (v == null) {
     return v;
   }
   if (v instanceof Decimal128) {
-    return v.toString();
+    const text = v.toString(); // 0.0000001 comes as 1E-7
+    return text.includes('E') ? plainNumberFormat.format(text as any) : text;
   }
   if (v instanceof Double) {
     return v.valueOf();
@@ -232,7 +241,7 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
             if (value === null || value === undefined) {
                 return null;
             }
-            return value?.toString();
+            return String(normalizeMongoValue(value));
         } else if (field.type == AdminForthDataTypes.INTEGER) {
             return value instanceof Long ? value.toString() : value;
         } else if (field.isArray?.enabled && Array.isArray(value)) {
@@ -281,7 +290,7 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
             if (value === "" || value === null) {
                 return null;
             }
-            return value.toString();
+            return toDecimal(value);
         }
 
         if (field.isArray?.enabled && field.isArray.itemType === AdminForthDataTypes.INTEGER && Array.isArray(value)) {
@@ -329,7 +338,19 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
             }
             const column = resource.dataSourceColumns.find((col) => col.name === (filter as IAdminForthSingleFilter).field);
             const filterValue = (filter as IAdminForthSingleFilter).value;
-            if (column && [AdminForthDataTypes.INTEGER, AdminForthDataTypes.DECIMAL, AdminForthDataTypes.FLOAT].includes(column.type as any)) {
+            if (column?.type === AdminForthDataTypes.DECIMAL) {
+                const operator = filter.operator as any;
+                const query = (convert: (v: any) => any) => ({
+                    [column.name]: (this.OperatorsMap as any)[operator](Array.isArray(filterValue) ? filterValue.map(convert) : convert(filterValue)),
+                });
+                // other programs can store the number as a double, and for MongoDB the double 0.1 is a bit more than the decimal 0.1
+                const forms = [query(toDecimal), query((v) => v === null ? null : +v)];
+                const takesEitherForm = [
+                    AdminForthFilterOperators.EQ, AdminForthFilterOperators.IN, AdminForthFilterOperators.GTE, AdminForthFilterOperators.LTE,
+                ].includes(operator);
+                return takesEitherForm ? { $or: forms } : { $and: forms };
+            }
+            if (column && [AdminForthDataTypes.INTEGER, AdminForthDataTypes.FLOAT].includes(column.type as any)) {
                 const convert = (v: any) => column.type === AdminForthDataTypes.INTEGER ? toInteger(v) : +v;
                 // Handle array values for IN/NIN operators
                 const convertedValue = Array.isArray(filterValue) 
@@ -463,7 +484,12 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
             alias => aggregations[alias].operation === 'median'
         );
 
+        const groupAliases = Object.keys(groupId ?? {});
+
         return result.map((row: any) => {
+            groupAliases.forEach(alias => {
+                row[alias] = normalizeMongoValue(row[alias]);
+            });
             medianAliases.forEach(alias => {
                 row[alias] = calculateMedian(row[alias].filter((v: any) => v != null && Number.isFinite(+v)));
             });
@@ -583,11 +609,7 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
         }
         if (type === AdminForthDataTypes.DECIMAL) {
             const double = String(+id) === id.trim() ? [+id] : [];
-            try {
-                return [Decimal128.fromString(id.trim()), ...double, id];
-            } catch {
-                return [id]; // Decimal128 holds 34 digits, a longer value is stored as text
-            }
+            return [toDecimal(id), ...double, id];
         }
         return [id];
     }

@@ -8,9 +8,6 @@ importers:
 
   .:
     dependencies:
-      bson:
-        specifier: ^7.3.4
-        version: 7.3.4
       dayjs:
         specifier: ^1.11.23
         version: 1.11.23
