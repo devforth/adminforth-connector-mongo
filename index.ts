@@ -347,8 +347,8 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
                 const compared = { [`$${operator}`]: [left, right] };
                 return { $expr: operator === AdminForthFilterOperators.NE ? compared : { $and: [compared, { $ne: [left, null] }, { $ne: [right, null] }] } };
             },
-            in: (column, values) => column.isArray?.enabled ? { [column.name]: { $in: values } } : single(column, AdminForthFilterOperators.IN, values),
-            nin: (column, values) => column.isArray?.enabled ? { [column.name]: { $nin: values } } : single(column, AdminForthFilterOperators.NIN, values),
+            in: (column, values) => single(column, AdminForthFilterOperators.IN, values),
+            nin: (column, values) => single(column, AdminForthFilterOperators.NIN, values),
             like: like(''),
             ilike: like('i'),
             isEmpty,
@@ -420,10 +420,22 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
                 return doubles.length ? this.withOtherForm(filter.operator, query, { [column.name]: { $in: doubles, $type: 'double' } }) : query;
             }
             const field = (filter as IAdminForthSingleFilter).field as string;
-            const query = { [field]: ((this.OperatorsMap as any)[filter.operator as any] as any)(filterValue) };
-            const isList = [AdminForthFilterOperators.IN, AdminForthFilterOperators.NIN].includes(filter.operator as any);
-            const objectIds = (isList ? filterValue : [filterValue]).filter(isObjectIdText).map((id: string) => new ObjectId(id));
-            return objectIds.length ? this.withOtherForm(filter.operator, query, { [field]: { $in: objectIds } }) : query;
+            const { EQ, NE, IN, NIN, GT, GTE, LT, LTE } = AdminForthFilterOperators;
+            const operator = filter.operator as any;
+            const query = (value: any) => ({ [field]: (this.OperatorsMap as any)[operator](value) });
+            const values = [IN, NIN].includes(operator) ? filterValue : [filterValue];
+            const objectIds = values.filter(isObjectIdText).map((id: string) => new ObjectId(id));
+            // one list and not $or, with which MongoDB sorts all matches itself instead of reading them from the index
+            if (objectIds.length && [EQ, IN].includes(operator)) {
+                return { [field]: { $in: [...values, ...objectIds] } };
+            }
+            if (objectIds.length && [NE, NIN].includes(operator)) {
+                return { [field]: { $nin: [...values, ...objectIds] } };
+            }
+            if (objectIds.length && [GT, GTE, LT, LTE].includes(operator) && (column?.primaryKey || column?.foreignResource)) {
+                return { $or: [query(filterValue), query(objectIds[0])] };
+            }
+            return query(filterValue);
         }
 
         // filter is a AndOr filter
@@ -651,7 +663,7 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
     // ids come as text, and MongoDB never finds a number or an ObjectId by text
     private idForms(resource: any, id: any): any[] {
         const { type } = resource.dataSourceColumns.find((col: any) => col.primaryKey);
-        const textForms = isObjectIdText(id) ? [new ObjectId(id), id] : [id];
+        const textForms = isObjectIdText(id) ? [id, new ObjectId(id)] : [id];
         if (typeof id !== 'string' || !id.trim() || Number.isNaN(+id)) {
             return textForms;
         }
@@ -670,9 +682,16 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
 
     async updateRecordOriginalValues({ resource, recordId, newValues }: any) {
         const collection = this.client.db().collection(resource.table);
+        const pk = this.getPrimaryKey(resource);
+        const idFields = Object.keys(newValues).filter((name) => [newValues[name]].flat().some(isObjectIdText));
+        const isStoredAsObjectId = (value: any) => [value].flat().some((item) => item instanceof ObjectId);
+        const toObjectId = (value: any): any => Array.isArray(value) ? value.map(toObjectId) : isObjectIdText(value) ? new ObjectId(value as string) : value;
         // one value at a time, a sharded collection refuses $in here
         for (const id of this.idForms(resource, recordId)) {
-            const res = await collection.updateOne({ [this.getPrimaryKey(resource)]: id }, { $set: newValues });
+            // the panel sends every id as text, a stored ObjectId must stay an ObjectId
+            const stored = idFields.length ? await collection.findOne({ [pk]: id }, { projection: Object.fromEntries(idFields.map((name) => [name, 1])) }) : null;
+            const objectIds = idFields.filter((name) => isStoredAsObjectId(stored?.[name])).map((name) => [name, toObjectId(newValues[name])]);
+            const res = await collection.updateOne({ [pk]: id }, { $set: { ...newValues, ...Object.fromEntries(objectIds) } });
             if (res.matchedCount > 0) {
                 return;
             }
