@@ -49,6 +49,7 @@ function normalizeMongoValue(v: any) {
 }
 
 class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataSourceConnector {
+    supportsStrictFilters = true;
 
     private closed = false;
 
@@ -323,7 +324,44 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
         return query;
     }
 
-    getFilterQuery(resource: AdminForthResource, filter: IAdminForthSingleFilter | IAdminForthAndOrFilter): any {
+    getStrictFilterQuery(resource: AdminForthResource, filter: IAdminForthSingleFilter | IAdminForthAndOrFilter): any {
+        const { INTEGER, FLOAT, DECIMAL } = AdminForthDataTypes;
+        // not `this.getFilterQuery`: an override of it in a subclass would start here again
+        const single = ({ name }: AdminForthResourceColumn, operator: any, value: any) => MongoConnector.prototype.getFilterQuery.call(this, resource, { field: name, operator, value }, false);
+        const isEmpty = ({ name, isArray }: AdminForthResourceColumn): any =>
+            // { $eq: null } also finds lists which have null as an item
+            ({ [name]: isArray?.enabled ? { $eq: null, $not: { $type: 'array' } } : { $eq: null } });
+        const like = ($options: string) => ({ name, type }: AdminForthResourceColumn, value: any): any => {
+            const $regex = escapeRegex(String(value));
+            return [INTEGER, FLOAT, DECIMAL].includes(type as any)
+                ? { $expr: { $regexMatch: { input: { $toString: `$${name}` }, regex: $regex, options: $options } } }
+                : { [name]: { $regex, $options } };
+        };
+
+        return this.walkFilter<any>(filter, resource, {
+            and: (children) => children.length ? { $and: children } : {},
+            or: (children) => children.length ? { $or: children } : { $expr: false },
+            compare: single,
+            compareFields: ({ name }, operator, { name: rightName }) => {
+                const [left, right] = [name, rightName].map((field) => ({ $ifNull: [`$${field}`, null] }));
+                const compared = { [`$${operator}`]: [left, right] };
+                return { $expr: operator === AdminForthFilterOperators.NE ? compared : { $and: [compared, { $ne: [left, null] }, { $ne: [right, null] }] } };
+            },
+            in: (column, values) => column.isArray?.enabled ? { [column.name]: { $in: values } } : single(column, AdminForthFilterOperators.IN, values),
+            nin: (column, values) => column.isArray?.enabled ? { [column.name]: { $nin: values } } : single(column, AdminForthFilterOperators.NIN, values),
+            like: like(''),
+            ilike: like('i'),
+            isEmpty,
+            isNotEmpty: (column) => ({ $nor: [isEmpty(column)] }),
+            rawNoSql: (query) => query,
+        });
+    }
+
+    getFilterQuery(resource: AdminForthResource, filter: IAdminForthSingleFilter | IAdminForthAndOrFilter, strict = this.strictFilters): any {
+        if (strict) {
+            return this.getStrictFilterQuery(resource, filter);
+        }
+
         // accept raw NoSQL filters for MongoDB
         if ((filter as IAdminForthSingleFilter).insecureRawNoSQL !== undefined) {
             return (filter as IAdminForthSingleFilter).insecureRawNoSQL;
@@ -404,7 +442,7 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
 
         const collection = this.client.db().collection(resource.table);
 
-        const match = filters?.subFilters?.length ? this.getFilterQuery(resource, filters) : {};
+        const match = filters?.subFilters?.length || (filters && this.strictFilters) ? this.getFilterQuery(resource, filters) : {};
 
         const groupByRules = this.normalizeGroupByRules(groupBy);
         let groupId: any = null;
@@ -532,7 +570,7 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
 
 
         const collection = this.client.db().collection(tableName);
-        const query = filters.subFilters.length ? this.getFilterQuery(resource, filters) : {};
+        const query = filters.subFilters.length || this.strictFilters ? this.getFilterQuery(resource, filters) : {};
 
         const sortArray: any[] = sort.map((s) => {
             return [s.field, this.SortDirectionsMap[s.direction]];
@@ -566,7 +604,7 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
             normalizedFilters = filterValidation.normalizedFilters as IAdminForthAndOrFilter;
         }
         const collection = this.client.db().collection(resource.table);
-        const query = normalizedFilters.subFilters.length ? this.getFilterQuery(resource, normalizedFilters) : {};
+        const query = normalizedFilters.subFilters.length || this.strictFilters ? this.getFilterQuery(resource, normalizedFilters) : {};
         return await collection.countDocuments(query);
     }
 
