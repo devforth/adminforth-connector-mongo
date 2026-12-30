@@ -1,5 +1,5 @@
 import dayjs from 'dayjs';
-import { Decimal128, Double, Long, MongoClient } from 'mongodb';
+import { Decimal128, Double, Long, MongoClient, ObjectId } from 'mongodb';
 import { IAdminForthDataSourceConnector, IAdminForthSingleFilter, IAdminForthAndOrFilter, AdminForthResource, IAggregationRule, IGroupByRule, IGroupByDateTrunc, IGroupByField, AdminForthResourceColumn } from 'adminforth';
 import { afLogger, checkIfFieldIsInsideResourceColumns } from 'adminforth';
 import { AdminForthDataTypes, AdminForthFilterOperators, AdminForthSortDirections, AdminForthBaseConnector } from 'adminforth';
@@ -24,6 +24,9 @@ const toDecimal = (value: any) => {
         return value; // null, or more than the 34 digits a Decimal128 holds: such a number is stored as text
     }
 };
+const OBJECT_ID_TEXT_RE = /^[0-9a-f]{24}$/;
+// JSON turns an ObjectId into this text, and MongoDB never finds an ObjectId by text
+const isObjectIdText = (value: any) => typeof value === 'string' && OBJECT_ID_TEXT_RE.test(value);
 const plainNumberFormat = new Intl.NumberFormat('en-US', { useGrouping: false, maximumFractionDigits: 100 });
 function normalizeMongoValue(v: any) {
   if (v == null) {
@@ -138,6 +141,10 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
               addType(fullKey, 'json');
               return;
             }
+            if (value instanceof ObjectId) {
+              addType(fullKey, 'string');
+              return;
+            }
             if (
                 value &&
                 typeof value === 'object' &&
@@ -246,6 +253,8 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
             return value instanceof Long ? value.toString() : value;
         } else if (field.isArray?.enabled && Array.isArray(value)) {
             return value.map((item) => item instanceof Long ? item.toString() : item);
+        } else if (field.primaryKey && value instanceof ObjectId) {
+            return value.toString(); // record ids are text everywhere in AdminForth, plugins save them in other databases
         }
 
         return value;
@@ -303,6 +312,17 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
         return value;
     }
 
+    // the same value can be stored in another type: eq and in find both forms, ne and nin leave both out
+    private withOtherForm(operator: any, query: any, otherForm: any) {
+        if ([AdminForthFilterOperators.EQ, AdminForthFilterOperators.IN].includes(operator)) {
+            return { $or: [query, otherForm] };
+        }
+        if ([AdminForthFilterOperators.NE, AdminForthFilterOperators.NIN].includes(operator)) {
+            return { $and: [query, { $nor: [otherForm] }] };
+        }
+        return query;
+    }
+
     getFilterQuery(resource: AdminForthResource, filter: IAdminForthSingleFilter | IAdminForthAndOrFilter): any {
         // accept raw NoSQL filters for MongoDB
         if ((filter as IAdminForthSingleFilter).insecureRawNoSQL !== undefined) {
@@ -358,19 +378,14 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
                     : convert(filterValue);
                 const query = { [column.name]: ((this.OperatorsMap as any)[filter.operator as any] as any)(convertedValue) };
                 const doubles = column.type === AdminForthDataTypes.INTEGER ? [filterValue].flat().filter(isListedDouble).map(Number) : [];
-                if (doubles.length) {
-                    // the type keeps out a Long with the same value as the double
-                    const isDouble = { [column.name]: { $in: doubles, $type: 'double' } };
-                    if ([AdminForthFilterOperators.EQ, AdminForthFilterOperators.IN].includes(filter.operator as any)) {
-                        return { $or: [query, isDouble] };
-                    }
-                    if ([AdminForthFilterOperators.NE, AdminForthFilterOperators.NIN].includes(filter.operator as any)) {
-                        return { $and: [query, { $nor: [isDouble] }] };
-                    }
-                }
-                return query;
+                // the type keeps out a Long with the same value as the double
+                return doubles.length ? this.withOtherForm(filter.operator, query, { [column.name]: { $in: doubles, $type: 'double' } }) : query;
             }
-            return { [(filter as IAdminForthSingleFilter).field as any]: ((this.OperatorsMap as any)[filter.operator as any] as any)(filterValue) };
+            const field = (filter as IAdminForthSingleFilter).field as string;
+            const query = { [field]: ((this.OperatorsMap as any)[filter.operator as any] as any)(filterValue) };
+            const isList = [AdminForthFilterOperators.IN, AdminForthFilterOperators.NIN].includes(filter.operator as any);
+            const objectIds = (isList ? filterValue : [filterValue]).filter(isObjectIdText).map((id: string) => new ObjectId(id));
+            return objectIds.length ? this.withOtherForm(filter.operator, query, { [field]: { $in: objectIds } }) : query;
         }
 
         // filter is a AndOr filter
@@ -595,11 +610,12 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
         return ret.insertedId;
     }
 
-    // ids come as text, and MongoDB never finds a number by text
+    // ids come as text, and MongoDB never finds a number or an ObjectId by text
     private idForms(resource: any, id: any): any[] {
         const { type } = resource.dataSourceColumns.find((col: any) => col.primaryKey);
+        const textForms = isObjectIdText(id) ? [new ObjectId(id), id] : [id];
         if (typeof id !== 'string' || !id.trim() || Number.isNaN(+id)) {
-            return [id];
+            return textForms;
         }
         if (type === AdminForthDataTypes.INTEGER) {
             return [toInteger(id), ...(isListedDouble(id) ? [{ $eq: +id, $type: 'double' }] : []), id];
@@ -611,7 +627,7 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
             const double = String(+id) === id.trim() ? [+id] : [];
             return [toDecimal(id), ...double, id];
         }
-        return [id];
+        return textForms;
     }
 
     async updateRecordOriginalValues({ resource, recordId, newValues }: any) {
@@ -642,8 +658,8 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
         }
         const collection = this.client.db().collection(resource.table);
         const { type } = (resource.dataSourceColumns as any[]).find((col) => col.primaryKey);
-        // these ids come from a list, where only a Long or a Decimal128 turns into text
-        const ids = recordIds.flatMap((id) => this.idForms(resource, id).filter((form) => type === AdminForthDataTypes.DECIMAL || form === id || form instanceof Long));
+        // these ids come from a list, where only a Long, a Decimal128 or an ObjectId turns into text
+        const ids = recordIds.flatMap((id) => this.idForms(resource, id).filter((form) => type === AdminForthDataTypes.DECIMAL || form === id || form instanceof Long || form instanceof ObjectId));
         const res = await collection.deleteMany({[this.getPrimaryKey(resource)]: { $in: ids }});
         return res.deletedCount ?? 0;
     }
