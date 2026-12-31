@@ -14,6 +14,9 @@ const toInteger = (value: any) => {
         && BigInt.asIntN(64, BigInt(value)) === BigInt(value);
     return isLong ? Long.fromBigInt(BigInt(value)) : +value;
 };
+// a list has an integer past 2^53 as a Long, an older version saved it as text
+const toListItems = (column: any, items: any[]) => column.isArray?.itemType !== AdminForthDataTypes.INTEGER ? items
+    : items.flatMap((item) => toInteger(item) instanceof Long ? [item, toInteger(item)] : item);
 // a stored double past 2^53 is listed rounded, so this text can mean that double too
 const isListedDouble = (value: any) => toInteger(value) instanceof Long && String(+value) === String(value).trim();
 // MongoDB compares a Decimal128 as a number, text it only compares with text
@@ -46,6 +49,26 @@ function normalizeMongoValue(v: any) {
     return Number(v.$numberDouble);
   }
   return v;
+}
+
+// Expression with all keys and values of a JSON field as one text, each on a line of its own, so LIKE can search them.
+// MongoDB has no recursion in expressions, values nested deeper than `depth` are left out
+function jsonToText(input: string, depth = 5): any {
+  const asText = { $convert: { input, to: 'string', onError: '', onNull: '' } };
+  if (!depth) {
+    return asText;
+  }
+  const item = `item${depth}`;
+  const join = (list: any, text: any) => ({
+    $reduce: { input: { $map: { input: list, as: item, in: text } }, initialValue: '', in: { $concat: ['$$value', '\n', '$$this'] } },
+  });
+  return { $switch: {
+    branches: [
+      { case: { $eq: [{ $type: input }, 'object'] }, then: join({ $objectToArray: input }, { $concat: [`$$${item}.k`, '\n', jsonToText(`$$${item}.v`, depth - 1)] }) },
+      { case: { $isArray: [input] }, then: join(input, jsonToText(`$$${item}`, depth - 1)) },
+    ],
+    default: asText,
+  } };
 }
 
 class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataSourceConnector {
@@ -331,8 +354,11 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
         const isEmpty = ({ name, isArray }: AdminForthResourceColumn): any =>
             // { $eq: null } also finds lists which have null as an item
             ({ [name]: isArray?.enabled ? { $eq: null, $not: { $type: 'array' } } : { $eq: null } });
-        const like = ($options: string) => ({ name, type }: AdminForthResourceColumn, value: any): any => {
+        const like = ($options: string) => ({ name, type, isArray }: AdminForthResourceColumn, value: any): any => {
             const $regex = escapeRegex(String(value));
+            if (type === AdminForthDataTypes.JSON && !isArray?.enabled) {
+                return { $expr: { $regexMatch: { input: jsonToText(`$${name}`), regex: $regex, options: $options } } };
+            }
             return [INTEGER, FLOAT, DECIMAL].includes(type as any)
                 ? { $expr: { $regexMatch: { input: { $toString: `$${name}` }, regex: $regex, options: $options } } }
                 : { [name]: { $regex, $options } };
@@ -374,6 +400,15 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
         }
 
         if ((filter as IAdminForthSingleFilter).field) {
+            const { field, operator, value, rightField } = filter as any;
+            const isTextSearch = !rightField && (operator === AdminForthFilterOperators.LIKE || operator === AdminForthFilterOperators.ILIKE);
+            if (isTextSearch && resource.dataSourceColumns.some((col) => col.name === field && col.type === AdminForthDataTypes.JSON && !col.isArray?.enabled)) {
+                return { $expr: { $regexMatch: {
+                    input: jsonToText(`$${field}`),
+                    regex: escapeRegex(String(value)),
+                    options: operator === AdminForthFilterOperators.ILIKE ? 'i' : '',
+                } } };
+            }
             // Field-to-field comparisons via $expr
             if ((filter as IAdminForthSingleFilter).rightField) {
                 const left = `$${(filter as IAdminForthSingleFilter).field}`;
@@ -419,11 +454,11 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
                 // the type keeps out a Long with the same value as the double
                 return doubles.length ? this.withOtherForm(filter.operator, query, { [column.name]: { $in: doubles, $type: 'double' } }) : query;
             }
-            const field = (filter as IAdminForthSingleFilter).field as string;
             const { EQ, NE, IN, NIN, GT, GTE, LT, LTE } = AdminForthFilterOperators;
-            const operator = filter.operator as any;
             const query = (value: any) => ({ [field]: (this.OperatorsMap as any)[operator](value) });
-            const values = [IN, NIN].includes(operator) ? filterValue : [filterValue];
+            const isList = [IN, NIN].includes(operator);
+            const listed = isList && column?.isArray?.enabled ? toListItems(column, filterValue) : filterValue;
+            const values = isList ? listed : [listed];
             const objectIds = values.filter(isObjectIdText).map((id: string) => new ObjectId(id));
             // one list and not $or, with which MongoDB sorts all matches itself instead of reading them from the index
             if (objectIds.length && [EQ, IN].includes(operator)) {
@@ -435,7 +470,7 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
             if (objectIds.length && [GT, GTE, LT, LTE].includes(operator) && (column?.primaryKey || column?.foreignResource)) {
                 return { $or: [query(filterValue), query(objectIds[0])] };
             }
-            return query(filterValue);
+            return query(listed);
         }
 
         // filter is a AndOr filter
@@ -469,16 +504,19 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
                 continue;
             }
             const g = groupByRule as IGroupByDateTrunc;
-            const tz = g.timezone ?? 'UTC';
+            // the connector stores a DATE as text, which is the same day in every time zone
+            const isDate = resource.dataSourceColumns.find((c) => c.name === g.field)?.type === AdminForthDataTypes.DATE;
+            const zone = g.timezone ?? 'UTC';
+            const tz = isDate ? { $cond: [{ $eq: [{ $type: `$${g.field}` }, 'date'] }, zone, 'UTC'] } : zone;
             const dateTruncSpec: any = { 
-                date: `$${g.field}`, 
+                date: isDate ? { $convert: { input: `$${g.field}`, to: 'date', onError: null } } : `$${g.field}`,
                 unit: g.truncation, 
                 timezone: tz,
             };
             if (g.truncation === 'week') {
                 dateTruncSpec.startOfWeek = 'Mon';
             }
-            groupId[alias] = { $dateTrunc: dateTruncSpec };
+            groupId[alias] = { $dateToString: { format: '%Y-%m-%d', date: { $dateTrunc: dateTruncSpec }, timezone: tz } };
         }
 
         const groupStage: Record<string, any> = {
@@ -512,19 +550,7 @@ class MongoConnector extends AdminForthBaseConnector implements IAdminForthDataS
                 _id: 0,
                 ...Object.fromEntries(groupByRules.map((groupByRule, index) => {
                     const alias = this.getGroupByResultAlias(groupByRule, index, groupByRules.length);
-                    return [alias, groupByRule.type === 'date_trunc' ? {
-                        $cond: {
-                            if: { $eq: [{ $type: `$_id.${alias}` }, "date"] },
-                            then: {
-                                $dateToString: {
-                                    format: "%Y-%m-%d",
-                                    date: `$_id.${alias}`,
-                                    timezone: (groupByRule as IGroupByDateTrunc).timezone ?? 'UTC'
-                                }
-                            },
-                            else: `$_id.${alias}`
-                        }
-                    } : `$_id.${alias}`];
+                    return [alias, `$_id.${alias}`];
                 })),
                 ...Object.fromEntries(
                     Object.keys(groupStage)
